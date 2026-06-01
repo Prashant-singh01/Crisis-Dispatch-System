@@ -1,0 +1,19 @@
+[theme]
+primaryColor = "#ff8a3d"
+backgroundColor = "#0a1020"
+secondaryBackgroundColor = "#111827"
+textColor = "#edf2ff"
+font = "sans serif"
+
+[client]
+showErrorDetails = true
+toolbarMode = "viewer"
+
+[logger]
+level = "debug"
+
+[server]
+port = 8501
+headless = true
+runOnSave = true
+enableXsrfProtection = true

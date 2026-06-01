@@ -1,0 +1,32 @@
+[
+  {
+    "resource_id": "AMB001",
+    "type": "Ambulance",
+    "location": "Dehradun",
+    "available": true
+  },
+  {
+    "resource_id": "BOAT001",
+    "type": "Rescue Boat",
+    "location": "Rishikesh",
+    "available": true
+  },
+  {
+    "resource_id": "FIRE001",
+    "type": "Fire Tender",
+    "location": "Mussoorie",
+    "available": true
+  },
+  {
+    "resource_id": "TANK001",
+    "type": "Water Tanker",
+    "location": "Haridwar",
+    "available": true
+  },
+  {
+    "resource_id": "MED001",
+    "type": "Medical Team",
+    "location": "Dehradun",
+    "available": true
+  }
+]

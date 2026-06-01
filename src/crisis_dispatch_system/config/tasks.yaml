@@ -1,0 +1,54 @@
+scout_task:
+  description: >
+    Analyze the live incident bundle for {region} and {disaster_type}.
+    Use the live incident JSON below, the source status, the Google News search
+    results, and the weather preview to filter noise, identify urgent reports,
+    and summarize the strongest crisis clusters.
+
+    Search terms:
+    {search_terms}
+
+    Live incidents:
+    {live_incidents_json}
+
+    Crisis clusters:
+    {crisis_clusters_json}
+
+    Source status:
+    {live_source_status_json}
+
+    Weather preview:
+    {weather_snapshot_json}
+  expected_output: >
+    A concise briefing with the total number of live reports, urgent signals,
+    source mix, report counts, and a structured list of candidate crisis clusters
+    that came from broad disaster discovery.
+  agent: scout_agent
+
+verification_task:
+  description: >
+    Verify the scout output by checking each serious live incident against OpenStreetMap
+    coordinates, current weather conditions for the area, and the proof links attached
+    to the incident reports. Flag any report that cannot be geocoded or that has a weak
+    confidence score.
+  expected_output: >
+    A verification report with validated coordinates, weather risk, GIS notes,
+    proof link notes, and a list of unmatched or doubtful reports.
+  agent: verification_agent
+
+orchestrator_task:
+  description: >
+    Use the verified incidents to allocate free emergency resources.
+    Prioritize life-threatening cases first, identify shortages, and recommend
+    immediate actions for responders in {region}. Also attach the emergency service
+    numbers that should be called for the selected crisis.
+
+    Resource preview:
+    {resource_preview_json}
+
+    Emergency services:
+    {emergency_services_json}
+  expected_output: >
+    A dispatch plan containing priorities, resource assignments, shortages,
+    critical hotspots, emergency service numbers, and a clear action summary.
+  agent: orchestrator_agent
