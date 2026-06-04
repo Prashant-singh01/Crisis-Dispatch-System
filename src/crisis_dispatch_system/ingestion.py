@@ -98,6 +98,35 @@ def _news_query(region: str, disaster_type: str, search_terms: str = "") -> str:
     return f"{scope} {' OR '.join(keywords[:6])} crisis alert"
 
 
+def _primary_google_queries(region: str, disaster_type: str, search_terms: str = "") -> list[str]:
+    scope = _normalize_scope(region)
+    base_keywords = _disaster_keywords(disaster_type)
+    top_keyword = search_terms.strip() or (base_keywords[0] if base_keywords else "crisis")
+    broad_label = "crisis" if disaster_type.lower() in {"any disaster", "any", "all", "mixed", "broad", "global", "crisis"} else disaster_type
+
+    if scope == "Global":
+        queries = [
+            f"{top_keyword} crisis",
+            f"{broad_label} emergency alert",
+            _news_query(scope, disaster_type, search_terms),
+        ]
+    else:
+        queries = [
+            f"crisis in {scope}",
+            f"{broad_label} in {scope}",
+            f"{top_keyword} in {scope}",
+            _news_query(scope, disaster_type, search_terms),
+        ]
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for query in queries:
+        cleaned = re.sub(r"\s+", " ", query).strip()
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            deduped.append(cleaned)
+    return deduped
+
+
 def _normalize_scope(region: str) -> str:
     cleaned = region.strip()
     if not cleaned:
@@ -113,10 +142,15 @@ def _country_keywords(country: str) -> list[str]:
     
     keywords_map = {
         "india": ["india", "indian", "maharashtra", "karnataka", "tamil nadu", "uttarakhand", "himachal", "bihar", "odisha", "rajasthan", "uttar pradesh", "delhi", "mumbai", "bangalore", "delhi", "hyderabad", "delhi", "kolkata", "dehradun", "uttarkashi"],
-        "usa": ["united states", "usa", "us ", "america", "american", "california", "texas", "florida", "new york", "chicago", "los angeles"],
-        "uk": ["united kingdom", "uk", "britain", "british", "england", "scotland", "wales", "london", "manchester"],
+        "usa": ["united states", "usa", "us", "america", "american", "california", "texas", "florida", "new york", "chicago", "los angeles", "washington"],
+        "united states": ["united states", "usa", "us", "america", "american", "california", "texas", "florida", "new york", "chicago", "los angeles", "washington"],
+        "uk": ["united kingdom", "uk", "britain", "british", "england", "scotland", "wales", "london", "manchester", "birmingham"],
+        "united kingdom": ["united kingdom", "uk", "britain", "british", "england", "scotland", "wales", "london", "manchester", "birmingham"],
         "europe": ["europe", "european", "france", "germany", "spain", "italy", "poland", "netherlands", "belgium"],
         "australia": ["australia", "australian", "sydney", "melbourne", "brisbane", "perth"],
+        "canada": ["canada", "canadian", "ontario", "quebec", "toronto", "vancouver", "alberta", "montreal", "ottawa"],
+        "brazil": ["brazil", "brazilian", "sao paulo", "rio de janeiro", "brasilia", "bahia", "amazonas", "porto alegre"],
+        "south africa": ["south africa", "south african", "johannesburg", "cape town", "durban", "pretoria", "gauteng"],
     }
     
     # Return keywords for the matching country, or empty list for Global
@@ -126,6 +160,77 @@ def _country_keywords(country: str) -> list[str]:
     
     # Default: return the country name itself
     return [normalized] if normalized != "global" else []
+
+
+def _country_aliases(country: str) -> set[str]:
+    normalized = _normalize_scope(country).lower()
+    alias_map = {
+        "india": {"india", "indian"},
+        "usa": {"usa", "united states", "united states of america", "us", "american"},
+        "united states": {"usa", "united states", "united states of america", "us", "american"},
+        "uk": {"uk", "united kingdom", "britain", "great britain", "british"},
+        "united kingdom": {"uk", "united kingdom", "britain", "great britain", "british"},
+        "australia": {"australia", "australian"},
+        "europe": {"europe", "european"},
+        "canada": {"canada", "canadian"},
+        "brazil": {"brazil", "brazilian", "brasil"},
+        "south africa": {"south africa", "south african"},
+    }
+    return alias_map.get(normalized, {normalized})
+
+
+def _google_region_code(scope: str) -> str:
+    region_code_map = {
+        "India": "IN",
+        "USA": "US",
+        "United States": "US",
+        "UK": "GB",
+        "United Kingdom": "GB",
+        "Australia": "AU",
+        "Europe": "GB",
+        "Canada": "CA",
+        "Brazil": "BR",
+        "South Africa": "ZA",
+        "Global": "US",
+    }
+    return region_code_map.get(scope, "US" if scope == "Global" else "IN")
+
+
+def _location_tokens(value: str) -> set[str]:
+    return {token for token in re.findall(r"[a-z0-9]+", value.lower()) if token}
+
+
+def _incident_matches_scope(incident: IncidentSignal, scope: str) -> bool:
+    normalized_scope = _normalize_scope(scope)
+    if normalized_scope == "Global":
+        return True
+
+    location_text = str(incident.location or "").strip()
+    if not location_text:
+        return False
+
+    aliases = _country_aliases(normalized_scope)
+    keyword_tokens = _location_tokens(" ".join(_country_keywords(normalized_scope)))
+    location_tokens = _location_tokens(location_text)
+
+    if location_tokens & keyword_tokens:
+        return True
+
+    geocoded_country = ""
+    try:
+        geocoded = geocode_location(location_text)
+        geocoded_country = str(geocoded.get("display_name") or geocoded.get("location") or "").lower()
+    except Exception:
+        geocoded_country = ""
+
+    if geocoded_country:
+        if any(alias in geocoded_country for alias in aliases):
+            return True
+        geocoded_tokens = _location_tokens(geocoded_country)
+        if geocoded_tokens & keyword_tokens:
+            return True
+
+    return False
 
 
 def _infer_incident_type(text: str, fallback: str) -> str:
@@ -152,6 +257,116 @@ def _base_region_coords(region: str) -> tuple[float | None, float | None]:
     if geocoded.get("found"):
         return float(geocoded["latitude"]), float(geocoded["longitude"])
     return None, None
+
+
+def _parse_signal_timestamp(value: str) -> datetime:
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except Exception:
+        timestamp = datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc)
+
+
+def _signal_sort_key(incident: IncidentSignal) -> tuple[int, float, float, int]:
+    age_seconds = max((datetime.now(timezone.utc) - _parse_signal_timestamp(incident.timestamp)).total_seconds(), 0.0)
+    source_bias = 3 if incident.source in {"google_news", "serper_search"} else 2 if incident.source == "web_keywords" else 1
+    return (
+        source_bias,
+        float(incident.confidence),
+        float(_severity_rank(incident.severity)),
+        int(-age_seconds),
+    )
+
+
+def _dedupe_signals(signals: list[IncidentSignal]) -> list[IncidentSignal]:
+    deduped: dict[str, IncidentSignal] = {}
+    for signal in signals:
+        signature = "|".join(
+            [
+                str(signal.location or "").strip().lower(),
+                str(signal.incident_type or "").strip().lower(),
+                re.sub(r"\W+", " ", str(signal.summary or "").strip().lower())[:120],
+            ]
+        )
+        existing = deduped.get(signature)
+        if existing is None or _signal_sort_key(signal) > _signal_sort_key(existing):
+            deduped[signature] = signal
+    return list(deduped.values())
+
+
+def _scrape_evidence_summary(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        response = requests.get(url, headers=REQUEST_HEADERS, timeout=8)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        meta_description = soup.find("meta", attrs={"name": "description"})
+        if meta_description and meta_description.get("content"):
+            return re.sub(r"\s+", " ", meta_description["content"]).strip()[:240]
+        og_description = soup.find("meta", attrs={"property": "og:description"})
+        if og_description and og_description.get("content"):
+            return re.sub(r"\s+", " ", og_description["content"]).strip()[:240]
+        text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
+        return text[:240]
+    except Exception:
+        return ""
+
+
+def _cross_reference_primary_results(
+    primary_signals: list[IncidentSignal],
+    reference_signals: list[IncidentSignal],
+) -> list[IncidentSignal]:
+    reference_texts = [
+        " ".join(
+            [
+                str(reference.location or "").lower(),
+                str(reference.incident_type or "").lower(),
+                str(reference.summary or "").lower(),
+            ]
+        )
+        for reference in reference_signals
+    ]
+
+    enriched: list[IncidentSignal] = []
+    for signal in primary_signals:
+        signal_text = " ".join(
+            [
+                str(signal.location or "").lower(),
+                str(signal.incident_type or "").lower(),
+                str(signal.summary or "").lower(),
+            ]
+        )
+        cross_referenced = any(
+            (
+                str(signal.location or "").lower() in reference_text and str(signal.location or "").strip()
+            )
+            or (
+                str(signal.incident_type or "").lower() in reference_text and str(signal.incident_type or "").strip()
+            )
+            for reference_text in reference_texts
+        )
+        summary = str(signal.summary or "").strip()
+        if not cross_referenced:
+            scraped_summary = _scrape_evidence_summary(signal.evidence_url or "")
+            if scraped_summary and scraped_summary.lower() not in summary.lower():
+                summary = f"{summary} Evidence: {scraped_summary}".strip()
+
+        confidence = min(
+            0.99,
+            float(signal.confidence) + (0.18 if cross_referenced else 0.04 if summary != str(signal.summary or "").strip() else 0.0),
+        )
+        enriched.append(
+            signal.model_copy(
+                update={
+                    "summary": summary,
+                    "confidence": confidence,
+                }
+            )
+        )
+    return enriched
 
 
 def _build_signal(
@@ -398,30 +613,101 @@ def fetch_gdelt_articles(region: str, disaster_type: str, limit: int = 5, search
 
 def fetch_google_news_alerts(region: str, disaster_type: str, limit: int = 5, search_terms: str = "") -> tuple[list[IncidentSignal], SourceStatus]:
     scope = _normalize_scope(region)
-    query = _news_query(scope, disaster_type, search_terms=search_terms)
+    region_code = _google_region_code(scope)
 
-    # Map country names to Google News region codes
-    region_code_map = {
-        "India": "IN",
-        "USA": "US",
-        "UK": "GB",
-        "United States": "US",
-        "Australia": "AU",
-        "Europe": "GB",
-        "Global": "US",
-    }
-    region_code = region_code_map.get(scope, "US" if scope == "Global" else "IN")
+    collected: list[IncidentSignal] = []
+    attempted_queries: list[str] = []
+    for query in _primary_google_queries(scope, disaster_type, search_terms):
+        attempted_queries.append(query)
+        try:
+            incidents, _meta = search_google_news(query=query, limit=limit, region=region_code)
+        except Exception:
+            continue
+        collected.extend(incidents)
 
-    try:
-        incidents, _meta = search_google_news(query=query, limit=limit, region=region_code)
-    except Exception as exc:
-        return [], SourceStatus(source="google_news", status="failed", note=str(exc))
+    incidents = _dedupe_signals(collected)
+    incidents.sort(key=_signal_sort_key, reverse=True)
+    incidents = incidents[: max(limit, min(len(incidents), limit * 2))]
+    if not incidents:
+        return [], SourceStatus(source="google_news", status="failed", note=f"No Google News crisis matches found for queries: {', '.join(attempted_queries[:3])}")
 
     return incidents[:limit], SourceStatus(
         source="google_news",
         status="ok",
         count=len(incidents[:limit]),
-        note=f"Fetched {len(incidents[:limit])} Google News results for {scope}.",
+        note=f"Fetched {len(incidents[:limit])} Google-first crisis results for {scope}.",
+    )
+
+
+def fetch_serper_alerts(region: str, disaster_type: str, limit: int = 5, search_terms: str = "") -> tuple[list[IncidentSignal], SourceStatus]:
+    scope = _normalize_scope(region)
+    api_key = os.getenv("SERPER_API_KEY", "").strip()
+    if not api_key:
+        return [], SourceStatus(source="serper_search", status="skipped", note="SERPER_API_KEY is not configured.")
+
+    headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
+    region_lat, region_lon = _base_region_coords(scope)
+    signals: list[IncidentSignal] = []
+    attempted_queries: list[str] = []
+    for query in _primary_google_queries(scope, disaster_type, search_terms)[:3]:
+        attempted_queries.append(query)
+        try:
+            response = requests.post(
+                "https://google.serper.dev/search",
+                headers=headers,
+                json={"q": query, "num": max(5, limit)},
+                timeout=10,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except Exception:
+            continue
+
+        for result in payload.get("organic", [])[:limit]:
+            title = str(result.get("title") or "Serper result")
+            snippet = str(result.get("snippet") or title)
+            link = str(result.get("link") or "")
+            date_hint = str(result.get("date") or "")
+            timestamp = datetime.now(timezone.utc)
+            if date_hint:
+                try:
+                    timestamp = parsedate_to_datetime(date_hint)
+                except Exception:
+                    timestamp = datetime.now(timezone.utc)
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+            location = scope
+            try:
+                geocoded = geocode_location(f"{title} {snippet}")
+                if geocoded.get("found"):
+                    location = str(geocoded.get("location") or scope)
+            except Exception:
+                location = scope
+            signals.append(
+                _build_signal(
+                    source="serper_search",
+                    title=title,
+                    summary=snippet,
+                    incident_type=_infer_incident_type(f"{title} {snippet}", disaster_type.lower()),
+                    location=location,
+                    severity="medium" if "alert" in snippet.lower() or "warning" in snippet.lower() else "low",
+                    people_affected=0,
+                    medical_emergency=any(token in snippet.lower() for token in ["rescue", "injur", "hospital", "evacuat"]),
+                    timestamp=timestamp,
+                    latitude=region_lat,
+                    longitude=region_lon,
+                    confidence=0.78,
+                    evidence_url=link,
+                )
+            )
+
+    signals = _dedupe_signals(signals)
+    signals.sort(key=_signal_sort_key, reverse=True)
+    return signals[:limit], SourceStatus(
+        source="serper_search",
+        status="ok" if signals else "failed",
+        count=len(signals[:limit]),
+        note=f"Fetched {len(signals[:limit])} Serper Google results for {scope}." if signals else f"No Serper matches found for queries: {', '.join(attempted_queries[:3])}",
     )
 
 
@@ -589,40 +875,54 @@ def collect_live_incidents(scenario: DisasterScenario) -> LiveIncidentBundle:
     statuses: list[SourceStatus] = []
     notes: list[str] = []
 
+    primary_signals: list[IncidentSignal] = []
+    reference_signals: list[IncidentSignal] = []
+
     for fetcher in (
-        fetch_ndma_alerts,
         fetch_google_news_alerts,
-        fetch_gdacs_alerts,
-        fetch_gdelt_articles,
-        fetch_reliefweb_reports,
-        fetch_imd_alerts,
-        fetch_web_keyword_alerts,  # ✅ NEW: Web keyword scanner
+        fetch_serper_alerts,
+        fetch_web_keyword_alerts,
     ):
         fetched, status = fetcher(scope, scenario.disaster_type, scenario.report_count, scenario.search_terms)
         statuses.append(status)
         if fetched:
-            incidents.extend(fetched)
+            primary_signals.extend(fetched)
+
+    for fetcher in (
+        fetch_ndma_alerts,
+        fetch_gdacs_alerts,
+        fetch_gdelt_articles,
+        fetch_reliefweb_reports,
+        fetch_imd_alerts,
+    ):
+        fetched, status = fetcher(scope, scenario.disaster_type, scenario.report_count, scenario.search_terms)
+        statuses.append(status)
+        if fetched:
+            reference_signals.extend(fetched)
+
+    primary_signals = _dedupe_signals(primary_signals)
+    reference_signals = _dedupe_signals(reference_signals)
+    incidents = _cross_reference_primary_results(primary_signals, reference_signals)
+
+    if not incidents and reference_signals:
+        incidents = reference_signals
+        notes.append("Google-first discovery returned no direct matches, so secondary reference feeds are shown.")
+    elif primary_signals and reference_signals:
+        notes.append("Google-first discovery was cross-referenced against GDACS, GDELT, NDMA, and other public feeds.")
 
     # ✅ CRITICAL FIX: Post-filter incidents to match the selected region
     if scope and scope != "Global":
-        country_keywords = _country_keywords(scope)
-        filtered_incidents = []
-        for incident in incidents:
-            location_lower = str(incident.location).lower()
-            if any(keyword in location_lower for keyword in country_keywords):
-                filtered_incidents.append(incident)
-        
-        if filtered_incidents:
-            incidents = filtered_incidents
-        else:
-            notes.append(f"No incidents found specifically in {scope}; showing broader region results.")
+        filtered_incidents = [
+            incident for incident in incidents
+            if _incident_matches_scope(incident, scope)
+        ]
+        incidents = filtered_incidents
+        if not filtered_incidents:
+            notes.append(f"No incidents found specifically in {scope}.")
 
+    incidents = _dedupe_signals(incidents)
     incidents.sort(
-        key=lambda incident: (
-            _severity_rank(incident.severity),
-            incident.confidence,
-            -incident.people_affected,
-        ),
+        key=_signal_sort_key,
         reverse=True,
     )
 

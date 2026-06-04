@@ -17,6 +17,21 @@ def _normalize_ollama_model(model_name: str) -> str:
 
 
 def build_ollama_llm() -> LLM:
+    crew_model = os.getenv("CREW_LLM_MODEL", "").strip()
+    temperature = float(os.getenv("OLLAMA_TEMPERATURE", "0.2"))
+    if crew_model:
+        llm_kwargs = {
+            "model": crew_model,
+            "temperature": temperature,
+        }
+        if crew_model.startswith("ollama/"):
+            llm_kwargs["base_url"] = (
+                os.getenv("OLLAMA_BASE_URL")
+                or os.getenv("API_BASE")
+                or "http://localhost:11434"
+            )
+        return LLM(**llm_kwargs)
+
     model = _normalize_ollama_model(
         os.getenv("OLLAMA_MODEL") or os.getenv("MODEL") or "llama3.1:latest"
     )
@@ -25,7 +40,6 @@ def build_ollama_llm() -> LLM:
         or os.getenv("API_BASE")
         or "http://localhost:11434"
     )
-    temperature = float(os.getenv("OLLAMA_TEMPERATURE", "0.2"))
     return LLM(
         model=f"ollama/{model}",
         base_url=base_url,

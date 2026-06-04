@@ -8,8 +8,10 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
 
 PROJECT_SRC = Path(__file__).resolve().parent / "src"
+load_dotenv(Path(__file__).resolve().parent / ".env")
 if str(PROJECT_SRC) not in sys.path:
     sys.path.insert(0, str(PROJECT_SRC))
 
@@ -393,6 +395,36 @@ def _preview_incident_records(preview: dict[str, Any]) -> list[dict[str, Any]]:
     return normalized
 
 
+def _format_incident_timestamp(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "Unknown"
+    return text.replace("T", " ").replace("+00:00", " UTC")
+
+
+def _incident_display_summary(incident: dict[str, Any]) -> str:
+    summary = _clean_text(incident.get("summary", ""), max_length=260)
+    if summary:
+        return summary
+    incident_type = str(incident.get("incident_type") or "incident").replace("_", " ").title()
+    location = incident.get("location") or "Unknown location"
+    return f"{incident_type} reported near {location}."
+
+
+def _incident_display_title(incident: dict[str, Any], position: int) -> str:
+    location = incident.get("location") or "Unknown location"
+    incident_type = str(incident.get("incident_type") or "incident").replace("_", " ").title()
+    severity = str(incident.get("severity") or "unknown").upper()
+    return f"{position + 1}. {location} · {incident_type} · {severity}"
+
+
+def _dispatch_action_message(location: str, incident_type: str, severity: str) -> str:
+    clean_location = location or "Unknown location"
+    clean_type = incident_type or "incident"
+    clean_severity = severity or "unknown"
+    return f"Dispatch alert prepared for {clean_location} regarding {clean_type} ({clean_severity})."
+
+
 def _crisis_cluster_records(preview: dict[str, Any]) -> list[dict[str, Any]]:
     clusters = preview.get("crisis_clusters") or []
     return [cluster if isinstance(cluster, dict) else dict(cluster) for cluster in clusters]
@@ -522,7 +554,7 @@ def _render_preview(preview: dict[str, Any]) -> None:
         st.markdown('<div class="section-card">', unsafe_allow_html=True)
         st.markdown('<div class="section-title">Live Crisis Signals</div>', unsafe_allow_html=True)
         st.markdown(
-            f'<div class="section-copy">Fetched {len(incident_records)} live signals and grouped them into {len(crisis_records) or len(incident_records)} crisis clusters. Choose a crisis below to inspect proof and dispatch options.</div>',
+            f'<div class="section-copy">Fetched {len(incident_records)} live signals and grouped them into {len(crisis_records) or len(incident_records)} crisis clusters. Each fetched signal is listed below with place name, incident type, summary, source, and proof link so you can decide where help should go.</div>',
             unsafe_allow_html=True,
         )
         crisis_rows = pd.DataFrame(crisis_records)
@@ -531,6 +563,116 @@ def _render_preview(preview: dict[str, Any]) -> None:
             st.map(map_points, width="stretch")
         else:
             st.info("Coordinates are not available for these reports. The crisis details still appear below.")
+
+        st.markdown("#### All Fetched Incident Signals")
+        if incident_records:
+            st.caption(
+                "These are the raw live incidents collected for the selected country or focus area, including lower-severity reports."
+            )
+            for idx, incident in enumerate(incident_records):
+                severity = str(incident.get("severity", "unknown")).upper()
+                severity_class = _status_class(severity)
+                source = str(incident.get("source") or "unknown").upper()
+                incident_title = _incident_display_title(incident, idx)
+                with st.expander(incident_title, expanded=idx == 0):
+                    incident_location = str(incident.get("location") or "Unknown")
+                    incident_type_label = str(incident.get("incident_type") or "incident").replace("_", " ").title()
+                    st.markdown(f'<span class="chip {severity_class}">Severity: {severity}</span>', unsafe_allow_html=True)
+                    st.markdown(f'<span class="chip">Source: {source}</span>', unsafe_allow_html=True)
+                    if incident.get("medical_emergency"):
+                        st.markdown('<span class="chip status-high">Medical Emergency</span>', unsafe_allow_html=True)
+
+                    st.markdown(f"**Where:** {incident_location}")
+                    st.markdown(f"**What happened:** {incident_type_label}")
+                    st.markdown(f"**Summary:** {_incident_display_summary(incident)}")
+                    st.markdown(f"**Reported at:** {_format_incident_timestamp(incident.get('timestamp'))}")
+
+                    info_cols = st.columns(3)
+                    with info_cols[0]:
+                        st.markdown(f"**Confidence:** {float(incident.get('confidence') or 0):.0%}")
+                    with info_cols[1]:
+                        st.markdown(f"**People affected:** {incident.get('people_affected') or 0}")
+                    with info_cols[2]:
+                        coords = (
+                            f"{float(incident.get('latitude')):.4f}, {float(incident.get('longitude')):.4f}"
+                            if incident.get("latitude") is not None and incident.get("longitude") is not None
+                            else "Not available"
+                        )
+                        st.markdown(f"**Coordinates:** {coords}")
+
+                    proof_url = incident.get("evidence_url")
+                    if proof_url:
+                        st.link_button("Open source proof", proof_url)
+                    else:
+                        st.caption("No proof URL was attached for this incident.")
+
+                    resource_preview = {}
+                    if incident_location and incident_location != "Unknown":
+                        try:
+                            resource_preview = json.loads(
+                                ResourceAllocationTool().run(
+                                    location=incident_location,
+                                    disaster_type=str(scenario.get("disaster_type", incident.get("incident_type", "Flood"))),
+                                )
+                            )
+                        except Exception:
+                            resource_preview = {}
+
+                    guidance_cols = st.columns(2)
+                    with guidance_cols[0]:
+                        st.markdown("**Resource readiness:**")
+                        allocated_resources = resource_preview.get("allocated_resources") or []
+                        shortages = resource_preview.get("shortages") or []
+                        if allocated_resources:
+                            allocated_frame = pd.DataFrame(allocated_resources)
+                            display_cols = [
+                                col
+                                for col in ["resource_type", "location", "distance_km", "status"]
+                                if col in allocated_frame.columns
+                            ]
+                            st.dataframe(allocated_frame[display_cols], width="stretch", hide_index=True)
+                        else:
+                            st.caption("No nearby resource allocation preview available yet.")
+                        if shortages:
+                            st.markdown(f"**Shortages:** {', '.join(shortages)}")
+
+                    with guidance_cols[1]:
+                        st.markdown("**Emergency contacts:**")
+                        try:
+                            incident_services = build_emergency_service_dispatches(
+                                location=incident_location,
+                                incident_type=str(incident.get("incident_type") or scenario.get("disaster_type", "incident")),
+                                severity=str(incident.get("severity") or "medium"),
+                                medical_emergency=bool(incident.get("medical_emergency", False)),
+                            )
+                        except Exception:
+                            incident_services = []
+
+                        if incident_services:
+                            service_frame = pd.DataFrame(incident_services)
+                            display_cols = [
+                                col
+                                for col in ["service", "number", "purpose", "priority"]
+                                if col in service_frame.columns
+                            ]
+                            st.dataframe(service_frame[display_cols], width="stretch", hide_index=True)
+                        else:
+                            st.caption("No emergency contact mapping available for this incident.")
+
+                    if st.button(
+                        f"Send help to {incident_location}",
+                        key=f"dispatch_incident_{idx}",
+                        use_container_width=True,
+                    ):
+                        st.success(
+                            _dispatch_action_message(
+                                incident_location,
+                                incident_type_label,
+                                severity,
+                            )
+                        )
+        else:
+            st.info("No live incident rows were collected from the current fetch.")
 
         if not crisis_rows.empty:
             # Show all crises in tabs for easy browsing
@@ -683,24 +825,50 @@ def _render_preview(preview: dict[str, Any]) -> None:
     lower_left, lower_right = st.columns(2)
 
     with lower_left:
-        st.subheader("Crisis Stream")
-        if crisis_rows.empty:
+        st.subheader("Incident Stream")
+        if incidents.empty:
             st.info("No live reports generated.")
         else:
+            incident_stream = incidents.copy()
+            if "incident_type" in incident_stream.columns:
+                incident_stream["incident_type"] = incident_stream["incident_type"].apply(
+                    lambda value: str(value or "incident").replace("_", " ").title()
+                )
+            if "timestamp" in incident_stream.columns:
+                incident_stream["timestamp"] = incident_stream["timestamp"].apply(_format_incident_timestamp)
+            if "summary" in incident_stream.columns:
+                incident_stream["summary"] = incident_stream["summary"].apply(
+                    lambda value: _clean_text(value, max_length=120)
+                )
             show_columns = [
                 col
                 for col in [
                     "location",
                     "incident_type",
-                    "report_count",
-                    "source_count",
+                    "summary",
+                    "source",
                     "severity",
                     "confidence",
-                    "latest_timestamp",
+                    "people_affected",
+                    "medical_emergency",
+                    "timestamp",
                 ]
-                if col in crisis_rows.columns
+                if col in incident_stream.columns
             ]
-            st.dataframe(crisis_rows[show_columns], width="stretch", hide_index=True)
+            renamed = incident_stream[show_columns].rename(
+                columns={
+                    "location": "Location",
+                    "incident_type": "Incident",
+                    "summary": "Summary",
+                    "source": "Source",
+                    "severity": "Severity",
+                    "confidence": "Confidence",
+                    "people_affected": "People Affected",
+                    "medical_emergency": "Medical Emergency",
+                    "timestamp": "Reported At",
+                }
+            )
+            st.dataframe(renamed, width="stretch", hide_index=True)
 
     with lower_right:
         st.subheader("Resource Preview")

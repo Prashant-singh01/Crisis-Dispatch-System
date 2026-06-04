@@ -13,6 +13,7 @@ from crisis_dispatch_system.crisis_intel import build_emergency_service_dispatch
 from crisis_dispatch_system.geodata import geocode_location
 from crisis_dispatch_system.ingestion import collect_live_incidents, fetch_weather_snapshot
 from crisis_dispatch_system.models import DisasterScenario, DispatchPlan, ScoutBrief, VerificationBundle
+from crisis_dispatch_system.rag import build_rag_query, ingest_live_bundle, retrieve_relevant_context
 from crisis_dispatch_system.tools.resource_tool import ResourceAllocationTool
 from crisis_dispatch_system.storage import save_dispatch_run, save_live_incident_snapshot
 
@@ -209,7 +210,7 @@ def _fallback_dispatch_plan(
     return dispatch_plan.model_dump()
 
 
-def _execute_crew_subprocess(crew_inputs: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+def _execute_crew_subprocess(crew_inputs: dict[str, Any], timeout_seconds: float | None) -> dict[str, Any]:
     crew_script = """
 import contextlib
 import io
@@ -265,6 +266,13 @@ print(json.dumps(payload))
     return json.loads(completed_process.stdout.strip() or "{}")
 
 
+def _crew_timeout_seconds() -> float | None:
+    raw_value = str(os.getenv("CREWAI_TIMEOUT_SECONDS", "20")).strip().lower()
+    if raw_value in {"", "none", "null", "off", "false", "0", "-1"}:
+        return None
+    return float(raw_value)
+
+
 def run_dispatch_scenario(
     scenario: DisasterScenario | dict[str, Any],
     preview: dict[str, Any] | None = None,
@@ -290,6 +298,7 @@ def run_dispatch_scenario(
         "live_incidents_json": json.dumps(live_bundle.model_dump(), indent=2),
         "crisis_clusters_json": json.dumps(crisis_clusters, indent=2),
         "selected_crisis_json": json.dumps(primary_crisis, indent=2),
+        "retrieved_context_json": json.dumps(preview.get("retrieved_context", {}), indent=2),
         "live_incident_count": len(live_bundle.incidents),
         "live_source_status_json": json.dumps([status.model_dump() for status in live_bundle.source_status], indent=2),
         "weather_snapshot_json": json.dumps(preview.get("weather", {}), indent=2),
@@ -304,7 +313,7 @@ def run_dispatch_scenario(
     try:
         crew_payload = _execute_crew_subprocess(
             crew_inputs,
-            timeout_seconds=float(os.getenv("CREWAI_TIMEOUT_SECONDS", "20")),
+            timeout_seconds=_crew_timeout_seconds(),
         )
         dispatch_plan_data = crew_payload.get("dispatch_plan")
         task_outputs = crew_payload.get("task_outputs") or []
@@ -391,7 +400,15 @@ def build_ui_preview(scenario: DisasterScenario | dict[str, Any]) -> dict[str, A
         else geocode_location(focus_region)
     )
     live_bundle = collect_live_incidents(parsed_scenario)
+    rag_ingestion = ingest_live_bundle(parsed_scenario, live_bundle)
     crisis_clusters, primary_crisis = _cluster_context(live_bundle, focus_region, parsed_scenario.search_terms)
+    rag_query = build_rag_query(parsed_scenario, primary_crisis)
+    retrieved_context = retrieve_relevant_context(
+        rag_query,
+        region=focus_region or live_bundle.region,
+        disaster_type=parsed_scenario.disaster_type,
+        limit=int(os.getenv("RAG_TOP_K", "6")),
+    )
     dispatch_location = (
         primary_crisis.get("location")
         or (location_data.get("display_name") if location_data.get("found") else focus_region)
@@ -425,6 +442,9 @@ def build_ui_preview(scenario: DisasterScenario | dict[str, Any]) -> dict[str, A
         "weather": weather_data,
         "weather_error": weather_error,
         "live_bundle": live_bundle,
+        "rag_ingestion": rag_ingestion,
+        "rag_query": rag_query,
+        "retrieved_context": retrieved_context,
         "crisis_clusters": crisis_clusters,
         "selected_crisis": primary_crisis,
         "emergency_services": emergency_services,

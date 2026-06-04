@@ -14,6 +14,9 @@ scout_task:
     Crisis clusters:
     {crisis_clusters_json}
 
+    Retrieved RAG evidence:
+    {retrieved_context_json}
+
     Source status:
     {live_source_status_json}
 
